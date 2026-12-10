@@ -204,3 +204,77 @@ def test_rebuild_local_tables_merges_new_raw_rows_with_processed_openf1_exports(
     assert len(persisted) == 2
     canonical = pd.read_csv(processed / "session_laps.csv")
     assert set(canonical["driver_number"].astype(int)) == {44, 63}
+
+
+def test_openf1_client_does_not_cache_empty_or_404_responses(tmp_path):
+    from src.data.openf1_client import OpenF1Client
+
+    class Resp:
+        def __init__(self, status, payload):
+            self.status_code, self._payload, self.headers = status, payload, {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                import requests
+                raise requests.HTTPError(str(self.status_code))
+
+        def json(self):
+            return self._payload
+
+    responses = [Resp(404, {"detail": "No results found."}), Resp(200, []), Resp(200, [{"lap_number": 1}])]
+    calls = []
+
+    class Session:
+        def get(self, url, params=None, timeout=None):
+            calls.append(url)
+            return responses[len(calls) - 1]
+
+    client = OpenF1Client(session=Session(), cache_dir=tmp_path, min_interval_seconds=0, sleep=lambda _s: None)
+    assert client.session_endpoint("laps", 1) == []          # 404 -> empty, no retries
+    assert client.session_endpoint("laps", 1) == []          # empty -> not cached
+    assert client.session_endpoint("laps", 1) == [{"lap_number": 1}]
+    assert client.session_endpoint("laps", 1) == [{"lap_number": 1}]  # served from cache
+    assert len(calls) == 3
+
+
+def test_session_mapping_handles_names_the_alias_table_missed():
+    sessions = pd.DataFrame([
+        {"year": 2025, "circuit_short_name": "Spa-Francorchamps", "date_start": "2025-07-25T10:30:00+00:00", "session_name": "Practice 1"},
+        {"year": 2025, "circuit_short_name": "Yas Marina Circuit", "date_start": "2025-12-07T13:00:00+00:00", "session_name": "Race"},
+        {"year": 2025, "circuit_short_name": "Melbourne", "date_start": "2025-03-14T01:30:00+00:00", "session_name": "Practice 1"},
+        {"year": 2025, "circuit_short_name": "Sakhir", "date_start": "2025-02-26T07:00:00+00:00", "session_name": "Day 1"},
+    ])
+    calendar = pd.DataFrame([
+        {"season": 2025, "round": 1, "race_name": "Australian Grand Prix", "circuit_id": "albert_park", "date": "2025-03-16"},
+        {"season": 2025, "round": 13, "race_name": "Belgian Grand Prix", "circuit_id": "spa", "date": "2025-07-27"},
+        {"season": 2025, "round": 24, "race_name": "Abu Dhabi Grand Prix", "circuit_id": "yas_marina", "date": "2025-12-07"},
+    ])
+    mapped = _map_sessions_to_calendar(sessions, calendar)
+    assert mapped["round"].tolist()[:3] == [13, 24, 1]
+    assert pd.isna(mapped["round"].iloc[3])  # pre-season testing stays unmapped
+
+
+def test_sync_processes_newest_sessions_first(tmp_path):
+    from datetime import datetime, timezone
+
+    sessions = [
+        {"session_key": k, "session_name": "Race", "year": 2025, "meeting_key": k,
+         "circuit_short_name": "X", "date_start": f"2025-0{m}-01T12:00:00+00:00",
+         "date_end": f"2025-0{m}-01T14:00:00+00:00", "is_cancelled": False}
+        for k, m in ((1, 3), (2, 5), (3, 7))
+    ]
+    order = []
+
+    class Client:
+        def sessions(self, year, refresh=False, max_age_seconds=None):
+            return sessions if year == 2025 else []
+
+        def session_endpoint(self, endpoint, session_key):
+            if endpoint == "drivers":
+                order.append(session_key)
+            return []
+
+    sync = OpenF1Sync(Client(), processed_dir=tmp_path / "p", raw_dir=tmp_path / "r",
+                      state_path=tmp_path / "s.json", now_fn=lambda: datetime(2025, 12, 1, tzinfo=timezone.utc))
+    sync.sync(2025, 2025, max_sessions=2)
+    assert order == [3, 2]

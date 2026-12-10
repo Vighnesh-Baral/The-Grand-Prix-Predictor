@@ -63,7 +63,8 @@ def local_driver_standings(
     for col in ("points", "position_order"):
         races[col] = pd.to_numeric(races.get(col), errors="coerce")
     races["points"] = races["points"].fillna(0)
-    races["position_order"] = races["position_order"]
+    if "position" in races:          # Jolpica rows carry `position` (official order) without positionOrder
+        races["position_order"] = races["position_order"].fillna(pd.to_numeric(races["position"], errors="coerce"))
     aggregation = races.groupby("driver_id", dropna=False).agg(
         driver=("driver_name", "last"),
         points=("points", "sum"),
@@ -103,6 +104,8 @@ def local_constructor_standings(
     for col in ("points", "position_order"):
         races[col] = pd.to_numeric(races.get(col), errors="coerce")
     races["points"] = races["points"].fillna(0)
+    if "position" in races:
+        races["position_order"] = races["position_order"].fillna(pd.to_numeric(races["position"], errors="coerce"))
     aggregation = races.groupby("constructor_id", dropna=False).agg(
         constructor=("constructor_name", "last"),
         points=("points", "sum"),

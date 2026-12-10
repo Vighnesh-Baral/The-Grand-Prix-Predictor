@@ -94,7 +94,17 @@ def _atomic_csv(frame: pd.DataFrame, path: Path) -> None:
 
 
 def _map_sessions_to_calendar(sessions: pd.DataFrame, calendar: pd.DataFrame) -> pd.DataFrame:
-    """Match OpenF1 meeting metadata to Jolpica GP rows using circuit name + date."""
+    """Match OpenF1 sessions to Jolpica rounds.
+
+    The race date is the primary key: every session of a GP weekend starts
+    between ~4 days before and the day of the Jolpica race date, and two Grands
+    Prix are never that close together. Circuit-name agreement is only used to
+    break ties. The previous name-first matcher silently dropped every
+    Melbourne, Monte Carlo, Spa, Yas Marina and Imola session (OpenF1 uses
+    "Spa-Francorchamps"/"Yas Marina Circuit", Jolpica uses "spa"/"yas_marina"),
+    plus renamed 2026 circuit IDs such as "americas" and "vegas".
+    Pre-season testing has no race within the window and stays unmapped.
+    """
     if sessions.empty:
         return sessions
     result = sessions.copy()
@@ -107,31 +117,33 @@ def _map_sessions_to_calendar(sessions: pd.DataFrame, calendar: pd.DataFrame) ->
     races = calendar.copy()
     races["season"] = pd.to_numeric(races.get("season"), errors="coerce")
     races["round"] = pd.to_numeric(races.get("round"), errors="coerce")
-    races["_race_date"] = pd.to_datetime(races.get("date"), errors="coerce", utc=True)
+    # Jolpica gives a local race *date*; treat it as the whole UTC day.
+    races["_race_day"] = pd.to_datetime(races.get("date"), errors="coerce", utc=True).dt.normalize()
+    race_names = races.get("race_name", pd.Series(index=races.index, dtype=object)).map(_norm)
+    circuit_ids = races.get("circuit_id", pd.Series(index=races.index, dtype=object)).map(_norm)
     for idx, session in result.iterrows():
         year = pd.to_numeric(session.get("year"), errors="coerce")
         start = pd.to_datetime(session.get("date_start"), errors="coerce", utc=True)
         if pd.isna(year) or pd.isna(start):
             continue
-        candidates = races[races["season"].eq(year)].copy()
+        in_season = races["season"].eq(year)
+        # Days from session start to the end of the race day; FP1 is ~2-3.5,
+        # the race itself is ~0-1 (later than midnight UTC on race day, and Las
+        # Vegas-style night races can cross midnight UTC).
+        days_to_race = (races["_race_day"] + pd.Timedelta(days=1) - start).dt.total_seconds() / 86400
+        candidates = races[in_season & days_to_race.between(-0.6, 5.0)]
         if candidates.empty:
             continue
-        circuit = _norm(session.get("circuit_short_name"))
-        race_names = candidates.get("race_name", pd.Series(index=candidates.index, dtype=object)).map(_norm)
-        circuit_ids = candidates.get("circuit_id", pd.Series(index=candidates.index, dtype=object)).map(_norm)
-        aliases = CIRCUIT_ALIASES.get(circuit, ())
-        tokens = tuple(_norm(token) for token in (circuit, *aliases) if token)
-        name_match = pd.Series(False, index=candidates.index)
-        for token in tokens:
-            name_match |= race_names.str.contains(token, regex=False) | circuit_ids.str.contains(token, regex=False)
-        candidates = candidates[name_match].copy()
-        if candidates.empty:
-            continue
-        candidates["_distance_days"] = (candidates["_race_date"] - start).abs().dt.total_seconds() / 86400
-        candidates = candidates[candidates["_distance_days"].le(5)]
-        if candidates.empty:
-            continue
-        match = candidates.sort_values("_distance_days").iloc[0]
+        if len(candidates) > 1:
+            circuit = _norm(session.get("circuit_short_name"))
+            tokens = tuple(_norm(t) for t in (circuit, *CIRCUIT_ALIASES.get(circuit, ())) if t)
+            def _name_hit(i: int) -> bool:
+                names = (race_names.loc[i], circuit_ids.loc[i])
+                return any(t and n and (t in n or n in t) for t in tokens for n in names)
+            named = candidates[[_name_hit(i) for i in candidates.index]]
+            candidates = named if not named.empty else candidates
+            candidates = candidates.assign(_gap=days_to_race.loc[candidates.index]).sort_values("_gap")
+        match = candidates.iloc[0]
         result.loc[idx, "round"] = int(match["round"])
         result.loc[idx, "circuit_id"] = match.get("circuit_id")
         result.loc[idx, "race_name"] = match.get("race_name")
@@ -148,7 +160,9 @@ class OpenF1Sync:
         state_path: Path | str | None = None,
         free_delay_minutes: int = 35,
         now_fn=lambda: datetime.now(timezone.utc),
+        live_sessions_ttl_hours: float = 6.0,
     ) -> None:
+        self.live_sessions_ttl_seconds = float(live_sessions_ttl_hours) * 3600
         self.client = client or OpenF1Client()
         self.processed_dir = Path(processed_dir)
         self.raw_dir = Path(raw_dir)
@@ -238,7 +252,14 @@ class OpenF1Sync:
             _atomic_csv(combined, raw)
         return int(len(new))
 
-    def sync(self, start_year: int = 2023, end_year: int | None = None, *, refresh_sessions: bool = False) -> dict[str, Any]:
+    def sync(
+        self,
+        start_year: int = 2023,
+        end_year: int | None = None,
+        *,
+        refresh_sessions: bool = False,
+        max_sessions: int | None = None,
+    ) -> dict[str, Any]:
         if start_year < 2023:
             raise ValueError("OpenF1 historical API coverage starts in 2023; use FastF1/Jolpica for earlier seasons.")
         end_year = int(end_year or self.now_fn().year)
@@ -250,7 +271,13 @@ class OpenF1Sync:
         api_errors: list[str] = []
         for year in range(start_year, end_year + 1):
             try:
-                rows = self.client.sessions(year, refresh=refresh_sessions)
+                # The current season's session list changes every weekend, so it
+                # must not be served from a permanent cache.
+                max_age = self.live_sessions_ttl_seconds if year >= self.now_fn().year else None
+                try:
+                    rows = self.client.sessions(year, refresh=refresh_sessions, max_age_seconds=max_age)
+                except TypeError:  # test doubles / older clients without max_age support
+                    rows = self.client.sessions(year, refresh=refresh_sessions)
                 if rows:
                     session_frames.append(pd.DataFrame(rows))
             except Exception as exc:
@@ -332,6 +359,17 @@ class OpenF1Sync:
         eligible = all_sessions[all_sessions["session_code"].isin(ENDPOINT_POLICY)].copy()
         eligible = eligible[end_times.loc[eligible.index].notna() & (end_times.loc[eligible.index] <= now - self.free_delay)]
         eligible = eligible[eligible.get("is_cancelled", pd.Series(False, index=eligible.index)).fillna(False).astype(str).str.lower().isin(["false", "0", "no"])]
+        # Newest sessions first. A full multi-season backfill takes hours at the
+        # free tier's request rate; processing oldest-first meant an interrupted
+        # run never reached the current season at all.
+        eligible = eligible.assign(_end=end_times.loc[eligible.index]).sort_values("_end", ascending=False).drop(columns="_end")
+        if max_sessions is not None:
+            pending = [
+                rec for rec in eligible.to_dict(orient="records")
+                if any(not state.get(f"{rec.get('session_key')}:{ep}", {}).get("complete") for ep in ENDPOINT_POLICY.get(rec.get("session_code"), ()))
+            ]
+            keep_keys = {rec.get("session_key") for rec in pending[:max_sessions]}
+            eligible = eligible[eligible["session_key"].isin(keep_keys)]
 
         for session in eligible.to_dict(orient="records"):
             session_key = session.get("session_key")
@@ -526,11 +564,12 @@ def main() -> None:
     parser.add_argument("--refresh-sessions", action="store_true")
     parser.add_argument("--watch", action="store_true", help="Poll OpenF1 periodically; intended as a separate process.")
     parser.add_argument("--interval-minutes", type=int, default=15)
+    parser.add_argument("--max-sessions", type=int, default=None, help="Fetch at most N incomplete sessions this run (newest first).")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
     syncer = OpenF1Sync()
     if not args.watch:
-        print(json.dumps(syncer.sync(args.start_year, args.end_year, refresh_sessions=args.refresh_sessions), indent=2))
+        print(json.dumps(syncer.sync(args.start_year, args.end_year, refresh_sessions=args.refresh_sessions, max_sessions=args.max_sessions), indent=2))
         return
     if args.interval_minutes < 5:
         raise SystemExit("Use an interval of at least 5 minutes to avoid unnecessary API requests.")

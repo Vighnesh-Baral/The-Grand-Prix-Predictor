@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -23,6 +24,21 @@ from src.config import CACHE_DIR, JOLPICA_ALPHA_BASE_URL, JOLPICA_BASE_URL
 
 LOGGER = logging.getLogger(__name__)
 
+# Responses for a season that is still running (or was just completed and may
+# still receive corrections) go stale. Completed historical seasons are cached
+# indefinitely. Without this, the first download of the current season was
+# reused forever and new rounds never appeared unless --refresh re-downloaded
+# every season (which quickly hits Jolpica's hourly rate limit).
+LIVE_SEASON_CACHE_TTL_SECONDS = 6 * 60 * 60
+
+
+def is_live_season(season: int, now: datetime | None = None) -> bool:
+    """True for the current season, and for last season during Jan/Feb corrections."""
+    now = now or datetime.now(timezone.utc)
+    if season >= now.year:
+        return True
+    return season == now.year - 1 and now.month <= 2
+
 
 class JolpicaAPIError(RuntimeError):
     """Raised when Jolpica returns an unsuccessful or unusable response."""
@@ -34,7 +50,9 @@ class JolpicaClient:
         cache_dir: Path | str = CACHE_DIR / "jolpica",
         timeout: int = 30,
         min_request_interval: float = 0.27,
+        live_cache_ttl_seconds: float = LIVE_SEASON_CACHE_TTL_SECONDS,
     ) -> None:
+        self.live_cache_ttl_seconds = float(live_cache_ttl_seconds)
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.timeout = timeout
@@ -68,9 +86,18 @@ class JolpicaClient:
         path: str,
         params: dict[str, Any] | None = None,
         refresh: bool = False,
+        max_age_seconds: float | None = None,
     ) -> dict[str, Any]:
         url = f"{base_url.rstrip('/')}/{path.lstrip('/')}"
         cache_path = self._cache_path(url, params)
+        if cache_path.exists() and not refresh and max_age_seconds is not None:
+            try:
+                age = time.time() - cache_path.stat().st_mtime
+            except OSError:
+                age = float("inf")
+            if age > max_age_seconds:
+                LOGGER.debug("Cache for %s is %.0fs old; re-downloading", url, age)
+                refresh = True
         if cache_path.exists() and not refresh:
             try:
                 return json.loads(cache_path.read_text(encoding="utf-8"))
@@ -85,9 +112,13 @@ class JolpicaClient:
             self._last_request_at = time.monotonic()
             response.raise_for_status()
             payload = response.json()
-        except requests.RequestException as exc:
-            raise JolpicaAPIError(f"Jolpica request failed for {response.url if 'response' in locals() else url}: {exc}") from exc
-        except ValueError as exc:
+        except (requests.RequestException, ValueError) as exc:
+            stale = self._read_cache(cache_path)
+            if stale is not None:
+                LOGGER.warning("Jolpica refresh failed for %s (%s); using the older cached copy", url, exc)
+                return stale
+            if isinstance(exc, requests.RequestException):
+                raise JolpicaAPIError(f"Jolpica request failed for {response.url if 'response' in locals() else url}: {exc}") from exc
             raise JolpicaAPIError(f"Jolpica returned non-JSON content for {url}") from exc
 
         if not isinstance(payload, dict):
@@ -97,6 +128,14 @@ class JolpicaClient:
         except OSError as exc:
             LOGGER.warning("Could not write API cache %s: %s", cache_path, exc)
         return payload
+
+    @staticmethod
+    def _read_cache(cache_path: Path) -> dict[str, Any] | None:
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return payload if isinstance(payload, dict) else None
 
     @staticmethod
     def _get_mrdata(payload: dict[str, Any]) -> dict[str, Any]:
@@ -109,15 +148,18 @@ class JolpicaClient:
         refresh: bool = False,
         page_size: int = 100,
         nested_key: str | None = None,
+        season: int | None = None,
     ) -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []
         offset = 0
+        max_age = self._max_age_for(season)
         while True:
             payload = self._get_json(
                 JOLPICA_BASE_URL,
                 f"{path.strip('/')}.json",
                 {"limit": page_size, "offset": offset},
                 refresh=refresh,
+                max_age_seconds=max_age,
             )
             mrdata = self._get_mrdata(payload)
             collection: list[dict[str, Any]] = []
@@ -143,8 +185,13 @@ class JolpicaClient:
             offset += page_count
         return records
 
+    def _max_age_for(self, season: int | None) -> float | None:
+        if season is None or not is_live_season(int(season)):
+            return None
+        return self.live_cache_ttl_seconds
+
     def get_schedule(self, season: int, refresh: bool = False) -> list[dict[str, Any]]:
-        return self._fetch_ergast_collection(f"{season}/races", "Races", refresh=refresh)
+        return self._fetch_ergast_collection(f"{season}/races", "Races", refresh=refresh, season=season)
 
     @staticmethod
     def _expand_race_session_rows(races: list[dict[str, Any]], nested_key: str) -> list[dict[str, Any]]:
@@ -158,16 +205,16 @@ class JolpicaClient:
         return rows
 
     def get_race_results(self, season: int, refresh: bool = False) -> list[dict[str, Any]]:
-        races = self._fetch_ergast_collection(f"{season}/results", "Races", refresh=refresh, nested_key="Results")
+        races = self._fetch_ergast_collection(f"{season}/results", "Races", refresh=refresh, nested_key="Results", season=season)
         return self._expand_race_session_rows(races, "Results")
 
     def get_qualifying_results(self, season: int, refresh: bool = False) -> list[dict[str, Any]]:
-        races = self._fetch_ergast_collection(f"{season}/qualifying", "Races", refresh=refresh, nested_key="QualifyingResults")
+        races = self._fetch_ergast_collection(f"{season}/qualifying", "Races", refresh=refresh, nested_key="QualifyingResults", season=season)
         return self._expand_race_session_rows(races, "QualifyingResults")
 
     def get_sprint_results(self, season: int, refresh: bool = False) -> list[dict[str, Any]]:
         try:
-            races = self._fetch_ergast_collection(f"{season}/sprint", "Races", refresh=refresh, nested_key="SprintResults")
+            races = self._fetch_ergast_collection(f"{season}/sprint", "Races", refresh=refresh, nested_key="SprintResults", season=season)
             return self._expand_race_session_rows(races, "SprintResults")
         except JolpicaAPIError as exc:
             LOGGER.info("Sprint data unavailable for %s: %s", season, exc)
@@ -180,6 +227,7 @@ class JolpicaClient:
             f"{path}{table_key}.json",
             {"limit": 100, "offset": 0},
             refresh=refresh,
+            max_age_seconds=self._max_age_for(season),
         )
         mrdata = self._get_mrdata(payload)
         table = mrdata.get("StandingsTable", {})
@@ -265,6 +313,7 @@ class JolpicaClient:
                 JOLPICA_ALPHA_BASE_URL,
                 f"schedules/{season}/",
                 refresh=refresh,
+                max_age_seconds=self._max_age_for(season),
             )
         except JolpicaAPIError as exc:
             LOGGER.warning("Practice schedule unavailable for %s: %s", season, exc)
@@ -295,6 +344,7 @@ class JolpicaClient:
                         JOLPICA_ALPHA_BASE_URL,
                         f"results/{round_id}/{session_code}/",
                         refresh=refresh,
+                        max_age_seconds=self._max_age_for(season),
                     )
                 except JolpicaAPIError as exc:
                     LOGGER.debug("%s %s %s unavailable: %s", season, event_name, session_code, exc)
@@ -316,6 +366,7 @@ class JolpicaClient:
                         JOLPICA_ALPHA_BASE_URL,
                         f"results/{round_id}/FP/",
                         refresh=refresh,
+                        max_age_seconds=self._max_age_for(season),
                     )
                 except JolpicaAPIError as exc:
                     LOGGER.debug("%s %s combined FP unavailable: %s", season, event_name, exc)

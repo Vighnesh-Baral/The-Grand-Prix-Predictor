@@ -508,7 +508,7 @@ def build_race_feature_table(
         ["season", "constructor_id"], sort=False
     )["_team_event_podiums"].transform(lambda values: values.shift(1).fillna(0).cumsum())
     merge_cols = [
-        "season", "round", "constructor_id", "constructor_prev_avg_finish",
+        "season", "round", "constructor_id", "constructor_prev_avg_finish", "constructor_last_gp_avg_finish",
         "constructor_prev_points", "constructor_prev_podiums", "constructor_prev_wins", "constructor_prev_poles",
         "constructor_season_prev_avg_finish", "constructor_season_prev_wins",
         "constructor_season_prev_podiums", "constructor_season_prev_poles", "constructor_season_prev_points",

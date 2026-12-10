@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   Activity, ArrowRight, BarChart3, CalendarDays, CarFront, CheckCircle2,
@@ -8,6 +8,9 @@ import {
 } from 'lucide-react';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 import './styles.css';
+const AeroScene = lazy(() => import('./aero.jsx'));
+const ModelLab = lazy(() => import('./modellab.jsx'));
+import PhotoAirflow from './photoflow.jsx';
 
 const API = import.meta.env.VITE_API_BASE || '';
 const NAV = [
@@ -15,6 +18,17 @@ const NAV = [
   { group: 'PERFORMANCE', items: [['Constructor Intelligence', CarFront], ['Driver Intelligence', Users], ['Circuit Intelligence', CircuitBoard]] },
   { group: 'RESEARCH', items: [['Season Standings', Trophy], ['Model Lab', BarChart3]] },
 ];
+
+const PAGES = NAV.flatMap(group => group.items.map(([label]) => label));
+const pageSlug = label => label.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+// Routes live in the hash (#/race-centre) so direct links, refresh and back/forward work on any static host.
+const pageFromHash = () => {
+  const hash = window.location.hash;
+  if (!hash.startsWith('#/')) return null;
+  const slug = hash.slice(2).replace(/\/$/, '');
+  if (!slug) return null;
+  return PAGES.find(page => pageSlug(page) === slug) || 'Race Centre';
+};
 
 const PHOTO = {
   race: 'https://thumb.wikimedia.org/wikipedia/commons/thumb/0/0f/FIA_F1_Austria_2023_Nr._63_%281%29.jpg/1280px-FIA_F1_Austria_2023_Nr._63_%281%29.jpg',
@@ -72,9 +86,21 @@ const CONSTRUCTOR_NAME_FLAGS = {
   'williams':'gb','haas':'us','rb':'it','visa cash app rb':'it','alphatauri':'it','toro rosso':'it','sauber':'ch',
   'alfa romeo':'ch','force india':'in','racing point':'gb','renault':'fr','lotus':'gb','caterham':'my','brawn':'gb'
 };
-const driverFlagFor = row => DRIVER_FLAGS[String(row?.driver_id || '').toLowerCase()] || DRIVER_NAME_FLAGS[String(row?.driver_name || row?.driver || '').trim().toLowerCase()];
-const constructorFlagFor = row => CONSTRUCTOR_FLAGS[String(row?.constructor_id || '').toLowerCase()] || CONSTRUCTOR_NAME_FLAGS[String(row?.constructor_name || row?.constructor || '').trim().toLowerCase()];
+// One lookup for every flag in the app: /api/nationalities (Jolpica nationality fields plus a
+// documented reference table), by canonical ID first and then by accent-insensitive name.
+// The hard-coded maps above are only a fallback when the API is unreachable.
+let NATIONALITY = null;
+const nameKey = value => String(value || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const driverFlag = (id, name) => NATIONALITY
+  ? (NATIONALITY.drivers[String(id || '')] || NATIONALITY.driver_names[nameKey(name)] || null)
+  : (DRIVER_FLAGS[String(id || '').toLowerCase()] || DRIVER_NAME_FLAGS[String(name || '').trim().toLowerCase()] || null);
+const constructorFlag = (id, name) => NATIONALITY
+  ? (NATIONALITY.constructors[String(id || '')] || NATIONALITY.constructor_names[nameKey(name)] || null)
+  : (CONSTRUCTOR_FLAGS[String(id || '').toLowerCase()] || CONSTRUCTOR_NAME_FLAGS[String(name || '').trim().toLowerCase()] || null);
+const driverFlagFor = row => driverFlag(row?.driver_id, row?.driver_name || row?.driver);
+const constructorFlagFor = row => constructorFlag(row?.constructor_id, row?.constructor_name || row?.constructor);
 const countryCode = value => COUNTRY_CODES[String(value || '').trim()] || null;
+const UNAVAILABLE_TEXT = new Set(['not available', 'pending', 'result unavailable', 'unknown', '']);
 function CountryFlag({ country, code, className = '' }) {
   const iso = code || countryCode(country);
   return iso ? <img className={`country-flag ${className}`} src={`https://flagcdn.com/w40/${iso}.png`} srcSet={`https://flagcdn.com/w80/${iso}.png 2x`} alt={`${country || iso.toUpperCase()} flag`} loading="lazy" decoding="async"/> : null;
@@ -125,47 +151,28 @@ function Metric({ label, value, note, icon: Icon }) {
 function StatusPill({ children, tone = 'neutral' }) { return <span className={`status-pill ${tone}`}>{children}</span>; }
 function Empty({ title, body }) { return <div className="empty-state"><CircleHelp size={24}/><b>{title}</b><p>{body}</p></div>; }
 
-function LandingPage({ onEnter }) {
-  const [pointer, setPointer] = useState({ x: 0, y: 0 });
-  const [aeroMode, setAeroMode] = useState('flow');
-  const carRef = useRef(null);
-  const handlePointer = event => {
-    const bounds = event.currentTarget.getBoundingClientRect();
-    setPointer({
-      x: ((event.clientX - bounds.left) / bounds.width - 0.5) * 2,
-      y: ((event.clientY - bounds.top) / bounds.height - 0.5) * 2,
-    });
-  };
-  useEffect(() => {
-    const viewer = carRef.current;
-    if (!viewer) return undefined;
-    const applyMaterials = () => {
-      const materials = viewer.model?.materials || [];
-      materials.forEach(material => {
-        const pbr = material.pbrMetallicRoughness;
-        if (!pbr) return;
-        // The supplied GLB ships without a base-colour texture/factor. Set an
-        // intentional graphite finish instead of allowing model-viewer to show white.
-        pbr.setBaseColorFactor([0.13, 0.15, 0.18, 1]);
-        pbr.setMetallicFactor(0.72);
-        pbr.setRoughnessFactor(0.31);
-      });
-    };
-    const motionPreference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
-    const syncMotionPreference = () => {
-      if (motionPreference?.matches) viewer.removeAttribute('auto-rotate');
-      else viewer.setAttribute('auto-rotate', '');
-    };
-    viewer.addEventListener('load', applyMaterials);
-    motionPreference?.addEventListener?.('change', syncMotionPreference);
-    syncMotionPreference();
-    if (viewer.loaded) applyMaterials();
-    return () => {
-      viewer.removeEventListener('load', applyMaterials);
-      motionPreference?.removeEventListener?.('change', syncMotionPreference);
-    };
-  }, []);
+function AeroLegend({ mode }) {
+  return mode === 'flow'
+    ? <div className="aero-legend"><span>Airspeed</span><i className="aero-legend-flow"/><div><small>Slower</small><small>Faster</small></div></div>
+    : <div className="aero-legend"><span>Surface pressure · illustrative scale</span><i className="aero-legend-pressure"/><div><small>Lower (suction)</small><small>Higher (stagnation)</small></div><em>Relative colours only, no physical units</em></div>;
+}
+function AeroWorkspace({ view, initial = 'flow', className = '' }) {
+  const [mode, setMode] = useState(initial);
+  return <div className={`aero-workspace ${className}`}>
+    <Suspense fallback={<div className="aero-scene"><span className="aero-scene-status">Loading the car model…</span></div>}>
+      <AeroScene mode={mode} view={view}/>
+    </Suspense>
+    <AeroLegend mode={mode}/>
+    <div className="aero-switch" role="group" aria-label="Aerodynamic visualisation mode">
+      <button className={mode === 'flow' ? 'active' : ''} aria-pressed={mode === 'flow'} onClick={() => setMode('flow')}>AIRFLOW</button>
+      <button className={mode === 'pressure' ? 'active' : ''} aria-pressed={mode === 'pressure'} onClick={() => setMode('pressure')}>PRESSURE FIELD</button>
+    </div>
+    <div className="aero-disclaimer">Illustrative visualisation · not a CFD solution · drag to orbit</div>
+  </div>;
+}
 
+function LandingPage({ onEnter }) {
+  const aeroPhotoRef = useRef(null);
   return <main className="gpp-landing">
     <div className="landing-grid" aria-hidden="true" />
     <div className="landing-redline" aria-hidden="true" />
@@ -176,33 +183,15 @@ function LandingPage({ onEnter }) {
         <h1>THE GRAND<br/><span>PRIX</span><em>PREDICTOR</em></h1>
         <p className="landing-description">A race is never decided by one number.<br/>The Grand Prix Predictor brings pace, form, circuit context and probability into one place.</p>
         <div className="landing-actions">
-          <button className="landing-enter" onClick={onEnter}><span>EXPLORE THE PLATFORM</span><ArrowRight size={17}/></button>
-          <a className="landing-action-note" href="#race-method">HOW THE ANALYSIS WORKS</a>
+          <button className="landing-enter" onClick={() => onEnter('Race Centre')}><span>EXPLORE THE PLATFORM</span><ArrowRight size={17}/></button>
+          <a className="landing-action-note" href="#race-method" onClick={e => { e.preventDefault(); document.getElementById('race-method')?.scrollIntoView({ behavior: 'smooth' }); }}>HOW THE ANALYSIS WORKS</a>
         </div>
         <div className="landing-hero-caption">FORMULA ONE · PERFORMANCE ANALYSIS · PREDICTIVE MODELS</div>
       </div>
 
-      <div className="landing-car-stage" onPointerMove={handlePointer} onPointerLeave={() => setPointer({ x: 0, y: 0 })} style={{ '--pointer-x': `${pointer.x * 5}px`, '--pointer-y': `${pointer.y * 4}px` }}>
+      <div className="landing-car-stage">
         <div className="car-aura" />
-        <div className="car-orbit orbit-one" />
-        <div className="car-orbit orbit-two" />
-        <div className="car-model-float">
-          <model-viewer ref={carRef} class="gpp-car-model" src="/models/f1-car.glb" alt="Animated 3D concept Formula racing car in graphite finish"
-            auto-rotate auto-rotate-delay="0" rotation-per-second="8deg" camera-controls disable-zoom disable-pan
-            interaction-prompt="none" camera-orbit="-28deg 68deg 120%" shadow-intensity="1.35" shadow-softness="0.9"
-            exposure="0.86" environment-image="neutral" tone-mapping="aces" ar="false" loading="eager" />
-        </div>
-        <div className={`aero-overlay ${aeroMode}`} aria-hidden="true">
-          {aeroMode === 'flow' ? <svg viewBox="0 0 760 520" preserveAspectRatio="none">
-            <defs><linearGradient id="flowStroke" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stopColor="#36b9ee" stopOpacity="0"/><stop offset=".45" stopColor="#58d7ff" stopOpacity=".95"/><stop offset="1" stopColor="#ed2638" stopOpacity=".68"/></linearGradient></defs>
-            {[0,1,2,3,4,5,6,7,8].map(i => <path key={i} className="flow-line" style={{ '--flow-delay': `${i * -0.72}s` }} d={`M -20 ${88+i*38} C 115 ${45+i*36}, 170 ${150+i*21}, 310 ${210+i*11} S 515 ${325+i*5}, 780 ${125+i*30}`} />)}
-            {[0,1,2,3,4,5].map(i => <circle key={i} r="3.3" fill="#75dcff"><animateMotion dur={`${5.5+i*.45}s`} repeatCount="indefinite" begin={`${-i*.9}s`} path={`M -20 ${88+i*48} C 115 ${45+i*36}, 170 ${150+i*21}, 310 ${210+i*11} S 515 ${325+i*5}, 780 ${125+i*30}`}/></circle>)}
-          </svg> : <div className="pressure-field"><i/><i/><i/><i/></div>}
-        </div>
-        <div className="aero-switch" role="group" aria-label="Aerodynamic visualisation mode">
-          <button className={aeroMode === 'flow' ? 'active' : ''} onClick={() => setAeroMode('flow')}>AIRFLOW</button>
-          <button className={aeroMode === 'pressure' ? 'active' : ''} onClick={() => setAeroMode('pressure')}>PRESSURE FIELD</button>
-        </div>
+        <AeroWorkspace view="hero" className="hero-aero"/>
       </div>
     </section>
 
@@ -225,10 +214,8 @@ function LandingPage({ onEnter }) {
 
     <section className="aero-editorial">
       <div className="aero-editorial-image">
-        <img src={PHOTO.race} alt="Formula One car generating aerodynamic load on track" loading="lazy"/>
-        <svg className="aero-editorial-lines" viewBox="0 0 900 460" preserveAspectRatio="none" aria-hidden="true">
-          {Array.from({length:9},(_,i)=><path key={i} className="flow-line" style={{'--flow-delay':`${i*-.8}s`}} d={`M -20 ${70+i*35} C 140 ${30+i*27}, 300 ${130+i*26}, 490 ${200+i*8} S 690 ${280+i*12}, 920 ${95+i*30}`}/>)}
-        </svg>
+        <img ref={aeroPhotoRef} src={PHOTO.race} alt="Formula One car generating aerodynamic load on track" loading="lazy"/>
+        <PhotoAirflow imgRef={aeroPhotoRef}/>
         <div className="aero-image-caption">ILLUSTRATIVE AIRFLOW PATHS · NOT A CFD SOLUTION</div>
         <PhotoCredit photo="race"/>
       </div>
@@ -265,7 +252,7 @@ function LandingPage({ onEnter }) {
 
     <section className="landing-final-cta">
       <img src={PHOTO.pack} alt="Formula One race pack" loading="lazy"/>
-      <div><span className="section-number">THE GRAND PRIX PREDICTOR</span><h2>Look beyond<br/>the finishing order.</h2><button className="landing-enter" onClick={onEnter}><span>ENTER THE PLATFORM</span><ArrowRight size={17}/></button></div>
+      <div><span className="section-number">THE GRAND PRIX PREDICTOR</span><h2>Look beyond<br/>the finishing order.</h2><button className="landing-enter" onClick={() => onEnter('Race Centre')}><span>ENTER THE PLATFORM</span><ArrowRight size={17}/></button></div>
       <PhotoCredit photo="pack"/>
     </section>
 
@@ -275,8 +262,27 @@ function LandingPage({ onEnter }) {
 }
 
 function App() {
-  const [showPlatform, setShowPlatform] = useState(false);
-  const [active, setActive] = useState('Race Centre');
+  const [route, setRoute] = useState(pageFromHash);       // null = landing page
+  const showPlatform = route !== null;
+  const active = route || 'Race Centre';
+  const navigate = useCallback(page => {
+    const target = typeof page === 'string' && PAGES.includes(page) ? page : (page === null ? null : 'Race Centre');
+    const url = target ? `#/${pageSlug(target)}` : `${window.location.pathname}${window.location.search}`;
+    if (url !== `${window.location.hash}` && !(target === null && !window.location.hash)) window.history.pushState(null, '', url);
+    setRoute(target);
+    window.scrollTo(0, 0);
+  }, []);
+  const setActive = navigate;
+  const [, setNationalityRevision] = useState(0);
+  useEffect(() => {
+    const sync = () => { setRoute(pageFromHash()); };
+    window.addEventListener('popstate', sync);
+    window.addEventListener('hashchange', sync);
+    return () => { window.removeEventListener('popstate', sync); window.removeEventListener('hashchange', sync); };
+  }, []);
+  useEffect(() => {
+    request('/api/nationalities').then(data => { NATIONALITY = data; setNationalityRevision(v => v + 1); }).catch(() => null);
+  }, []);
   const [overview, setOverview] = useState(null);
   const [events, setEvents] = useState([]);
   const [archiveEvents, setArchiveEvents] = useState([]);
@@ -390,15 +396,14 @@ function App() {
   const raceResults = eventDetail?.race_results || [];
   const qualiRows = eventDetail?.qualifying || [];
 
-  if (!showPlatform) return <LandingPage onEnter={(page = 'Race Centre') => { setActive(page); setShowPlatform(true); }} />;
+  if (!showPlatform) return <LandingPage onEnter={page => navigate(page)} />;
 
   return <div className="app-shell">
     <header className="workspace-nav">
-      <div className="workspace-brand"><Brand onClick={() => { setShowPlatform(false); setActive('Race Centre'); }}/></div>
+      <div className="workspace-brand"><Brand onClick={() => navigate(null)}/></div>
       <nav className="workspace-nav-links" aria-label="Platform sections">
-        {NAV.flatMap(group => group.items).map(([label, Icon]) => <button key={label} className={`workspace-nav-link ${active === label ? 'active' : ''}`} onClick={() => setActive(label)}><Icon size={15}/><span>{label}</span></button>)}
+        {NAV.flatMap(group => group.items).map(([label, Icon]) => <a key={label} href={`#/${pageSlug(label)}`} className={`workspace-nav-link ${active === label ? 'active' : ''}`} aria-current={active === label ? 'page' : undefined} onClick={e => { e.preventDefault(); navigate(label); }}><Icon size={15}/><span>{label}</span></a>)}
       </nav>
-      <button className="workspace-home" onClick={() => { setShowPlatform(false); setActive('Race Centre'); }} title="Back to introduction">INTRO <ArrowRight size={14}/></button>
     </header>
     <main className="main-area">
       <div className="content-wrap">
@@ -470,7 +475,8 @@ function App() {
           {active === 'Practice Intelligence' && <>
             <PageHeader kicker="WEEKEND INTELLIGENCE / SESSION DATA" title="Practice tells us how the car behaves." detail="Browse every loaded Grand Prix weekend in the 2018–2026 archive. Official Jolpica/FastF1 classifications are preferred; fastest-lap tables are reconstructed from FastF1/OpenF1 lap archives only when an official session classification is absent." right={<EventSelect events={archiveEvents} selected={practiceSelected} onChange={setPracticeSelected} label="GRAND PRIX ARCHIVE" placeholder="Select a Grand Prix"/>}/>
             <section className="panel"><div className="panel-heading"><div><div className="panel-kicker">HISTORICAL PRACTICE / FP1 · FP2 · FP3</div><h3>{titleEvent(practiceSelected)}</h3><p>{practiceRows.length ? `${practiceRows.length} driver-session records available.` : (practiceData?.detail || 'Loading this Grand Prix practice archive.')}</p></div><StatusPill tone={practiceRows.length ? 'success' : 'warning'}>{practiceRows.length ? 'PRACTICE DATA AVAILABLE' : 'DATA NOT FOUND'}</StatusPill></div>
-              <div className="practice-source-note">Sources: {practiceData?.row_sources?.join(' · ') || 'Awaiting source records'}. Lap-derived rows are fastest valid laps from available lap archives and are labelled separately from official classification results.</div>
+              <div className="practice-source-note"><Database size={16}/><div><b>Data sources</b><span>{practiceData?.row_sources?.join(' · ') || 'Awaiting source records'}</span><small>Lap-derived rows are fastest valid laps from available lap archives and are labelled separately from official classification results.</small></div>
+                <div className="practice-session-chips">{['FP1','FP2','FP3'].map(code => { const n = practiceRows.filter(row => row.session === code).length; return <span key={code} className={n ? 'on' : ''}><b>{code}</b>{n ? `${n} drivers` : 'missing'}</span>; })}</div></div>
             </section>
             {['FP1','FP2','FP3'].map(sessionCode => {
               const sessionRows = practiceRows.filter(row => row.session === sessionCode);
@@ -520,16 +526,23 @@ function App() {
           </>}
           {active === 'Circuit Intelligence' && <>
             <PageHeader kicker="CIRCUIT PROFILE / HISTORICAL CONTEXT" title="Every circuit asks a different question." detail={`All distinct F1 circuits present in the ${overview?.season_range || '2018–2026'} calendar, with historical Grand Prix records.`}/>
-            <section className="panel"><div className="panel-heading"><div><div className="panel-kicker">CIRCUIT DIRECTORY / {overview?.season_range || '2018–2026'}</div><h3>{circuits.length} circuits used since 2018</h3><p>Each circuit opens every available Grand Prix at that venue, including alternate event titles held at the same track.</p></div></div><div className="circuit-grid">{circuits.map(c => <button className="circuit-card" key={c.circuit_id} onClick={() => { setHistory(null); request(`/api/history/${encodeURIComponent(c.circuit_id)}?season=2018&last_season=${Math.max(...(overview?.seasons || [2026]))}`).then(setHistory).catch(err => setPredictionError(err.message)); }}><span className="circuit-country"><CountryFlag country={c.country}/>{c.country || 'Country unavailable'} · {c.first_used_season}–{c.last_used_season}</span><b>{c.circuit_name || c.circuit_id}</b><small>{(c.grand_prix_names || []).join(' · ') || c.locality || 'Grand Prix circuit'}</small><em>{c.event_count} calendar entries</em></button>)}</div>{history && <div className="history-result"><h4>{history.circuit_name || history.circuit_id} · {history.season_range} history</h4>{history.rows?.length ? <DataTable rows={history.rows} columns={Object.keys(history.rows[0]).slice(0,10)}/> : <Empty title="No circuit history available" body="The loaded race results do not contain completed records for this circuit in the selected year range."/>}</div>}</section>
+            <section className="panel"><div className="panel-heading"><div><div className="panel-kicker">CIRCUIT DIRECTORY / {overview?.season_range || '2018–2026'}</div><h3>{circuits.length} circuits used since 2018</h3><p>Each circuit opens every available Grand Prix at that venue, including alternate event titles held at the same track.</p></div></div><div className="circuit-grid">{circuits.map(c => <button className="circuit-card" key={c.circuit_id} onClick={() => { setHistory(null); request(`/api/history/${encodeURIComponent(c.circuit_id)}?season=2018&last_season=${Math.max(...(overview?.seasons || [2026]))}`).then(setHistory).catch(err => setPredictionError(err.message)); }}><span className="circuit-country"><CountryFlag country={c.country}/>{c.country || 'Country unavailable'} · {c.first_used_season}–{c.last_used_season}</span><b>{c.circuit_name || c.circuit_id}</b><small>{(c.grand_prix_names || []).join(' · ') || c.locality || 'Grand Prix circuit'}</small><em>{c.event_count} calendar entries</em></button>)}</div>{history && <div className="history-result"><h4>{history.circuit_name || history.circuit_id} · {history.season_range} history</h4>{history.rows?.length ? <DataTable rows={history.rows} columns={[
+                  { key: 'season', label: 'Season' }, { key: 'grand_prix', label: 'Grand Prix' },
+                  { key: 'winner', label: 'Winner', render: r => r.result_status && r.result_status !== 'Classified' ? <span className={`result-state ${r.result_status === 'Pending' ? 'pending' : ''}`}>{r.result_status}</span> : <span className="table-entity-name"><CountryFlag code={driverFlag(null, r.winner)} country={r.winner}/>{r.winner}</span> },
+                  { key: 'winner_constructor', label: 'Team', flag: 'constructor' },
+                  { key: 'podium', label: 'Podium', render: r => r.podium ? <span className="podium-cell">{r.podium.split(' · ').map((name, i) => <span key={i} className="table-entity-name"><i>P{i + 1}</i><CountryFlag code={driverFlag(null, name)} country={name}/>{name}</span>)}</span> : <span className={`result-state ${r.result_status === 'Pending' ? 'pending' : ''}`}>{r.result_status || 'Result unavailable'}</span> },
+                  { key: 'pole_sitter', label: 'Pole', flag: 'driver' },
+                  { key: 'fp1_fastest', label: 'FP1 fastest', flag: 'driver' }, { key: 'fp2_fastest', label: 'FP2 fastest', flag: 'driver' }, { key: 'fp3_fastest', label: 'FP3 fastest', flag: 'driver' },
+                  { key: 'race_date', label: 'Date' },
+                ]}/> : <Empty title="No circuit history available" body="The loaded race results do not contain completed records for this circuit in the selected year range."/>}</div>}</section>
           </>}
           {active === 'Season Standings' && <>
             <PageHeader kicker="CHAMPIONSHIP / SEASON TO DATE" title="The championship as it stood." detail="Standings are calculated from locally collected race and sprint result rows through the selected season." right={<select className="select-compact" value={season || ''} onChange={e => setSeason(Number(e.target.value))}>{(overview?.seasons || []).slice().reverse().map(s => <option key={s} value={s}>{s}</option>)}</select>}/>
             <div className="standings-grid"><StandingsPanel data={standings?.drivers || []} kind="driver"/><StandingsPanel data={standings?.constructors || []} kind="constructor"/></div><p className="footnote">Local fallback calculations may differ from official FIA/F1 tie-break rules and do not independently verify penalties or corrections not present in the source data.</p>
           </>}
           {active === 'Model Lab' && <>
-            <PageHeader kicker="MODEL VALIDATION / TRANSPARENCY" title="Measure the model honestly." detail="Chronological holdouts, event-level ranking performance and probability calibration matter more than a single headline accuracy."/>
-            <div className="method-warning"><AlertTriangle size={18}/><div><b>Hybrid models — experimental until backtested</b><p>Current inference combines the trained models with transparent expert-priority scores. The new constructor, long-run, tyre, pit-stop and reliability inputs must be retrained and evaluated on chronological unseen Grand Prix weekends before any accuracy claim is made.</p></div></div>
-            <section className="panel"><div className="panel-heading"><div><div className="panel-kicker">LOCAL EVALUATION FILE</div><h3>Training and test metrics</h3></div><StatusPill tone={metrics?.available ? 'success' : 'warning'}>{metrics?.available ? 'METRICS FOUND' : 'NOT FOUND'}</StatusPill></div>{metrics?.available ? <pre className="metrics-json">{JSON.stringify(metrics.metrics, null, 2)}</pre> : <Empty title="No local metrics file found" body={metrics?.detail || 'Copy the locally generated metrics.json into artifacts/ to inspect the previous model evaluation.'}/>}</section>
+            <PageHeader kicker="MODEL VALIDATION / TRANSPARENCY" title="Model intelligence & evaluation." detail="What the prediction system does, which models are actually running, and how they performed on Grands Prix they had never seen. Every figure comes from the saved evaluation file."/>
+            <Suspense fallback={<div className="panel"><div className="loading-state"><div className="loader"/><b>Loading model evaluation</b></div></div>}><ModelLab metrics={metrics}/></Suspense>
           </>}
         </>}
         <footer className="workspace-footer"><span>THE GRAND PRIX PREDICTOR</span><span>Independent motorsport analysis · Not affiliated with Formula 1 or the FIA</span></footer>
@@ -567,9 +580,9 @@ function PredictionPanel({ kind, selected, detail, prediction, error, loading, o
   </div>;
 }
 function StandingsPanel({ data, kind, note }) {
-  return <section className="panel standings-panel"><div className="panel-heading"><div><div className="panel-kicker">{kind === 'driver' ? 'DRIVERS' : 'CONSTRUCTORS'}</div><h3>{kind === 'driver' ? 'Driver championship' : 'Constructor championship'}</h3></div></div>{data?.length ? <div className="standings-table">{data.slice(0,20).map((row,i) => {
+  return <section className="panel standings-panel"><div className="panel-heading"><div><div className="panel-kicker">{kind === 'driver' ? 'DRIVERS' : 'CONSTRUCTORS'}</div><h3>{kind === 'driver' ? 'Driver championship' : 'Constructor championship'}</h3></div>{data?.length ? <span className="panel-count">{data.length} {kind === 'driver' ? 'drivers' : 'constructors'}</span> : null}</div>{data?.length ? <div className="standings-table"><div className="standing-row heading"><i>POS</i><b>{kind === 'driver' ? 'DRIVER' : 'CONSTRUCTOR'}</b><span>{kind === 'driver' ? 'TEAM' : ''}</span><em>WINS · PODIUMS</em><strong>POINTS</strong></div>{data.map((row,i) => {
     const flag = kind === 'driver' ? driverFlagFor(row) : constructorFlagFor(row);
-    return <div className="standing-row" key={row.driver_id || row.constructor_id || i}><i>{row.position || i+1}</i><b className="standing-name"><CountryFlag code={flag}/>{row.driver || row.constructor}</b><span>{row.constructor || ''}</span><strong>{fmt(row.points,0)} <small>pts</small></strong></div>;
+    return <div className="standing-row" key={row.driver_id || row.constructor_id || i}><i>{row.position || i+1}</i><b className="standing-name"><CountryFlag code={flag} country={kind === 'driver' ? row.driver : row.constructor}/>{row.driver || row.constructor}</b><span>{kind === 'driver' ? <><CountryFlag code={constructorFlag(null, row.constructor)} country={row.constructor}/>{row.constructor || ''}</> : ''}</span><em>{row.wins ?? 0} · {row.podiums ?? 0}</em><strong>{fmt(row.points,0)} <small>pts</small></strong></div>;
   })}</div> : <Empty title="Standings unavailable" body="No results for this season are available in the local dataset."/>}{note && <p className="footnote">{note}</p>}</section>;
 }
 
@@ -585,7 +598,11 @@ function DataTable({ rows, columns }) {
     else if (value !== null && value !== undefined && column.format === 'seconds-per-lap') display = `${Number(value) > 0 ? '+' : ''}${Number(value).toFixed(3)} s/lap`;
     else if (value !== null && value !== undefined && column.format === 'position') display = `P${Number(value).toFixed(1)}`;
     else if (value !== null && value !== undefined && column.format === 'number') display = Number(value).toFixed(1);
-    const flag = column.key === 'driver_name' || column.key === 'driver' ? driverFlagFor(r) : column.key === 'constructor_name' || column.key === 'constructor' ? constructorFlagFor(r) : null;
+    const unavailable = UNAVAILABLE_TEXT.has(String(value ?? '').trim().toLowerCase());
+    const flag = column.flag === 'driver' ? (unavailable ? null : driverFlag(null, value))
+      : column.flag === 'constructor' ? (unavailable ? null : constructorFlag(null, value))
+      : column.key === 'driver_name' || column.key === 'driver' ? driverFlagFor(r) : column.key === 'constructor_name' || column.key === 'constructor' ? constructorFlagFor(r) : null;
+    if (column.render) return <td key={column.key}>{column.render(r)}</td>;
     return <td key={column.key}>{flag ? <span className="table-entity-name"><CountryFlag code={flag}/>{display}</span> : display}</td>;
   })}</tr>)}</tbody></table></div>;
 }

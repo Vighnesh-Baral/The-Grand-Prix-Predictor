@@ -1,3 +1,20 @@
+## v0.10 — current-season data freshness and event-ranking models
+
+### Data freshness (why 2026 R20-R23 never arrived)
+- Jolpica and OpenF1 responses were cached forever. The first 2026 download was reused on every later run; `--refresh` re-downloaded every season and hit Jolpica's hourly limit. The live season's cache now expires after 6 hours, and a failed refresh falls back to the cached copy.
+- OpenF1 empty responses were cached permanently, and 404 ("no data") was retried 5 times with backoff. Empty/404 responses are no longer cached; 404 returns immediately.
+- The OpenF1 sync processed sessions oldest-first and had never reached 2025 or 2026 (state file: 2023 plus 17 sessions of 2024). It now runs newest-first, with `--max-sessions` for resumable backfills.
+- The session-to-round mapper dropped every Melbourne, Monte Carlo, Spa, Yas Marina and Imola session in all seasons, plus 2026 circuits with new Jolpica IDs (`americas`, `vegas`, `madring`). It now matches by race-date window (82 more sessions mapped; 0 disagreements with the old mapping).
+- New `python -m src.data.refresh_current [--retrain|--check]`.
+
+### Accuracy
+- Walk-forward backtest (blocks of 6 rounds, 2022 to 2026 R19, 111 GPs, each block trained only on earlier events) showed the legacy models did not beat trivial baselines: winner classifier 54.1% vs 57.7% for "pole-sitter wins"; podium 65.5% vs 66.4% for grid top 3.
+- The hand-weighted priority score blended 50/50 into served race predictions picked the winner in 38.7% of races alone and reduced the blend to 46.8%. It is now informational only.
+- New primary models: XGBoost pairwise event rankers (race and pole at PRE_FP/FP1/FP2/FP3) using field-relative weekend evidence (qualifying gap to pole and to teammate, grid) and recency-weighted lagged form. One-hot driver/constructor IDs and career totals are dropped. Probabilities come from a softmax with a backtest-fitted temperature; race podium odds come from Plackett-Luce simulation.
+- Backtest (see `metrics.json -> backtest_summary`): winner 60.4% vs grid 57.7%; finishing-order Spearman 0.664 vs 0.632; pole after FP3 40.5% vs fastest-practice 27.0% (quali-order Spearman 0.768 vs 0.680). Podium is level with grid (65.8% vs 66.4%). With 111 events the standard error is about 4.6 percentage points.
+- Deployed models now train on every completed event, including the current season (previously 2026 was inference-only, despite being a regulation-reset year).
+- Fixed `constructor_last_gp_avg_finish`: computed but never merged into training rows (0% coverage), yet populated at inference.
+
 ## v0.9.3 — client release / provider-independent identity integrity
 
 - Canonical driver keys are now based on normalized full names, independent of external provider IDs. Raw Jolpica/TIF1 IDs remain unchanged and available for provenance.

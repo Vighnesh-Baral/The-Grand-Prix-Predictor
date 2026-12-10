@@ -102,7 +102,10 @@ def test_all_five_models_train_save_load_and_predict(tmp_path, monkeypatch):
     race_predictions = predict_race(bundle, race_event)
     assert len(pole_pre_fp) == 8
     assert pole_pre_fp["forecast_cutoff"].eq("before_free_practice").all()
-    assert pole_pre_fp["prediction_basis"].eq("pre_free_practice_historical_form_ensemble").all()
+    assert pole_pre_fp["prediction_basis"].eq("event_ranker_softmax_calibrated_on_walk_forward_backtest").all()
+    for key in ("race_ranker", "pole_ranker_pre_fp", "pole_ranker_fp1", "pole_ranker_fp2", "pole_ranker_fp3"):
+        assert key in bundle["models"], key
+    assert "backtest_summary" in metrics
     assert np.isclose(pole_pre_fp["pole_score_share"].sum(), 1.0)
     assert len(pole) == 8
     assert np.isclose(pole["pole_score_share"].sum(), 1.0)
@@ -112,7 +115,8 @@ def test_all_five_models_train_save_load_and_predict(tmp_path, monkeypatch):
     assert np.isclose(race_predictions["win_score_share"].sum(), 1.0)
     assert np.isclose(race_predictions["podium_probability"].sum(), 3.0)
     assert race_predictions["dnf_probability"].between(0, 1).all()
-    assert race_predictions["prediction_method"].eq("hybrid_ml_expert_priority_monte_carlo").all()
+    assert race_predictions["prediction_method"].eq("event_ranker_plackett_luce").all()
+    assert sorted(race_predictions["predicted_order"].tolist()) == list(range(1, 9))
 
 
 def test_event_level_baselines_are_reported_for_pole_and_race_tasks():
@@ -197,3 +201,29 @@ def test_safety_car_scenarios_increase_race_outcome_uncertainty():
     assert np.isclose(frequent_neutralisation[0].sum(), 1.0)
     assert np.isclose(frequent_neutralisation[1].sum(), 3.0)
     assert frequent_neutralisation[0].max() < no_neutralisation[0].max()
+
+
+def test_ranking_features_are_lagged_and_inference_matches_training():
+    from src.models.ranking import add_ranking_features, event_features_with_history, RACE_RANK_FEATURES
+
+    rows = []
+    for rnd in range(1, 6):
+        for i, (drv, team) in enumerate([("a", "t1"), ("b", "t1"), ("c", "t2"), ("d", "t2")]):
+            rows.append({"season": 2025, "round": rnd, "date": f"2025-0{rnd}-01", "driver_id": drv, "constructor_id": team,
+                         "position_order": (i + rnd) % 4 + 1, "points": 10 - i, "grid": i + 1, "qualifying_position": i + 1,
+                         "best_qualifying_time_seconds": 80 + i * 0.3 + rnd * 0.01})
+    frame = pd.DataFrame(rows)
+    feats = add_ranking_features(frame)
+    first = feats[feats["round"] == 1]
+    assert first["drv_form_ewm"].isna().all(), "round 1 must not see its own result"
+    # Changing a result in round 5 must not change any round-5 feature.
+    altered = frame.copy()
+    altered.loc[altered["round"] == 5, "position_order"] = [4, 3, 2, 1]
+    assert np.allclose(add_ranking_features(altered).loc[altered["round"] == 5, "drv_form_ewm"],
+                       feats.loc[frame["round"] == 5, "drv_form_ewm"])
+    history = frame[frame["round"] < 5][["season", "round", "date", "driver_id", "constructor_id", "position_order", "points", "best_qualifying_time_seconds"]]
+    event = frame[frame["round"] == 5].copy()
+    inferred = event_features_with_history(event, history)
+    for column in RACE_RANK_FEATURES:
+        if column in inferred:
+            assert np.allclose(pd.to_numeric(inferred[column]).fillna(-1), pd.to_numeric(feats.loc[event.index, column]).fillna(-1)), column

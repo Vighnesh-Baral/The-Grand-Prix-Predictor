@@ -42,7 +42,66 @@ from src.features.build_features import (
     make_model_frame,
 )
 
+from src.models.ranking import (
+    POLE_PRE_FP_RANK_FEATURES,
+    POLE_RANK_FEATURES,
+    RACE_RANK_FEATURES,
+    add_ranking_features,
+    backtest_report,
+    fit_event_ranker,
+    fit_temperature,
+    walk_forward_scores,
+)
+
 LOGGER = logging.getLogger("f1_model_training")
+
+
+def _train_rankers(
+    race_features: pd.DataFrame,
+    pole_tables: dict[str, pd.DataFrame],
+    run_backtest: bool = True,
+    first_backtest_season: int = 2022,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Train event rankers for the race and each pole cutoff.
+
+    Each ranker is evaluated with a walk-forward backtest (train on every event
+    before a block of rounds, predict the block) and its softmax temperature is
+    fitted on those out-of-sample scores. The deployed ranker is then refit on
+    every completed event, including the current season: all form features are
+    lagged, so completed 2026 rounds are legitimate training data for the next
+    2026 round, and after a regulation reset they are the most relevant data.
+    """
+    models: dict[str, Any] = {}
+    reports: dict[str, Any] = {}
+    jobs = [("race_ranker", add_ranking_features(race_features), RACE_RANK_FEATURES, "position_order", "is_winner", "race")]
+    for cutoff, table in pole_tables.items():
+        features = POLE_PRE_FP_RANK_FEATURES if cutoff == "PRE_FP" else POLE_RANK_FEATURES
+        key = "pole_ranker_pre_fp" if cutoff == "PRE_FP" else f"pole_ranker_{cutoff.lower()}"
+        jobs.append((key, add_ranking_features(table), features, "qualifying_position", "is_pole", "pole"))
+    for key, frame, features, position_column, target, kind in jobs:
+        LOGGER.info("Training %s", key)
+        temperature = 1.0
+        if run_backtest:
+            scores = walk_forward_scores(frame, features, position_column, first_season=first_backtest_season)
+            if not scores.empty:
+                temperature = fit_temperature(frame, scores, target)
+                if kind == "race":
+                    baseline = -pd.to_numeric(frame["grid_clean"], errors="coerce")
+                    baseline_name = "starting grid order"
+                elif key != "pole_ranker_pre_fp":
+                    baseline = -pd.to_numeric(frame.get("fp_best_time_gap_pct"), errors="coerce").fillna(99.0)
+                    baseline_name = "fastest practice time"
+                else:
+                    baseline, baseline_name = None, None
+                report = backtest_report(frame, scores, kind, baseline)
+                report["baseline_name"] = baseline_name
+                report["softmax_temperature"] = temperature
+                report["method"] = f"walk-forward: blocks of 6 rounds from {first_backtest_season}, each trained only on earlier events"
+                reports[key] = report
+        ranker = fit_event_ranker(frame, features, position_column)
+        ranker.temperature = temperature
+        models[key] = ranker
+    return models, reports
 
 
 def _json_safe(value: Any) -> Any:
@@ -335,7 +394,10 @@ def _fit_select(
     # The 2026 season can be partial. Keep it available for event features but do
     # not train the deployed model on future rounds that would leak into earlier
     # 2026 predictions. Train the deployable bundle through the historical test year.
-    deployment_mask = seasons <= split_meta["test_season"]
+    # Every labelled row is a completed event and all features are lagged, so
+    # the current season's completed rounds are valid (and the most relevant)
+    # training data for its remaining rounds.
+    deployment_mask = seasons.notna()
     X_deploy, y_deploy = X.loc[deployment_mask], y.loc[deployment_mask]
     final_estimator = _candidate_estimators(
         task,
@@ -359,7 +421,7 @@ def _fit_select(
         "leaderboard": leaderboard,
         "test_baseline": baseline_metrics,
         "features": CATEGORICAL_FEATURES + numeric_features,
-        "deployment_training_through": int(split_meta["test_season"]),
+        "deployment_training_through": int(seasons[deployment_mask].max()),
     }
     return final_pipeline, metadata
 
@@ -376,6 +438,7 @@ def train_all_models(
     race_control_path: Path | str = PROCESSED_DIR / "openf1_race_control.csv",
     pit_stops_path: Path | str = PROCESSED_DIR / "openf1_pit.csv",
     openf1_drivers_path: Path | str = PROCESSED_DIR / "openf1_drivers.csv",
+    run_backtest: bool = True,
 ) -> dict[str, Any]:
     # Convert already-downloaded OpenF1 raw exports into canonical session/weather
     # tables before reading the default project paths. This is local-only; no API
@@ -445,8 +508,9 @@ def train_all_models(
             "note": "Hybrid expert-priority and ML ensemble. These are expert starting weights; the ML component is selected on a chronological validation season. Weather is shared event context and influences the trained model rather than creating a fabricated driver-specific edge."
         },
         "modeling_note": (
-            "Validation selects the model; the test season is untouched for reporting. "
-            "The deployed model is refit through the test season. Pole models are trained "
+            "Validation selects the legacy classifier; the test season is untouched for reporting. "
+            "Deployed models are refit on every completed event, including the current season. "
+            "Primary predictions come from event rankers evaluated in backtest_summary. Pole models are trained "
             "separately at FP1, FP2 and FP3 cutoffs. Race forecasts are post-qualifying "
             "forecasts and use current grid/qualifying plus Q-or-earlier weather, never race weather. "
             "Circuit/grid conversion features use only earlier races at the same circuit. Constructor intelligence includes current practice pace, compound-specific observed tyre-age slopes, lagged reliability and circuit results, and available OpenF1 Safety Car/VSC history. These pace/degradation fields remain proxies when fuel, traffic and run plans are unavailable."
@@ -454,6 +518,7 @@ def train_all_models(
     }
 
     pole_data_rows: dict[str, int] = {}
+    pole_tables: dict[str, pd.DataFrame] = {}
     # A dedicated historical-only model is trained with practice, session-lap and
     # observed-weather inputs removed. This is the only model used before FP1.
     pre_fp_features = build_race_feature_table(
@@ -468,6 +533,7 @@ def train_all_models(
     models["pole_pre_fp"] = pre_fp_pipeline
     metrics["tasks"]["pole_pre_fp"] = pre_fp_meta
     pole_data_rows["PRE_FP"] = int(len(pre_fp_features))
+    pole_tables["PRE_FP"] = pre_fp_features
 
     for cutoff in ("FP1", "FP2", "FP3"):
         pole_features = build_race_feature_table(
@@ -481,6 +547,7 @@ def train_all_models(
         models[model_key] = pipeline
         metrics["tasks"][model_key] = task_meta
         pole_data_rows[cutoff] = int(len(pole_features))
+        pole_tables[cutoff] = pole_features
         if cutoff == "FP3":
             models["pole"] = pipeline
             metrics["tasks"]["pole"] = task_meta
@@ -495,6 +562,14 @@ def train_all_models(
         pipeline, task_meta = _fit_select(task, race_features, numeric_features, split_meta)
         models[task] = pipeline
         metrics["tasks"][task] = task_meta
+
+    ranker_models, ranker_reports = _train_rankers(race_features, pole_tables, run_backtest=run_backtest)
+    models.update(ranker_models)
+    metrics["backtest_summary"] = ranker_reports
+    metrics["primary_models"] = {
+        "race": "race_ranker (XGBoost pairwise ranker + Plackett-Luce); legacy classifiers kept for DNF/position context",
+        "pole": "pole_ranker_<cutoff> (XGBoost pairwise ranker + softmax)",
+    }
 
     available_seasons = sorted(pd.to_numeric(race_features["season"], errors="coerce").dropna().astype(int).unique().tolist())
     practice_coverage = float(race_features["fp_session_count"].notna().mean()) if "fp_session_count" in race_features else 0.0
@@ -519,10 +594,10 @@ def train_all_models(
     metrics["data"] = {
         "rows": int(len(race_features)),
         "pole_feature_rows_by_cutoff": pole_data_rows,
-        "training_rows": int(race_features["season"].le(split_meta["test_season"]).sum()),
+        "training_rows": int(len(race_features)),
         "seasons": available_seasons,
-        "deployment_training_seasons": [year for year in available_seasons if year <= split_meta["test_season"]],
-        "inference_only_seasons": [year for year in available_seasons if year > split_meta["test_season"]],
+        "deployment_training_seasons": available_seasons,
+        "inference_only_seasons": [],
         "practice_rows": int(len(practice)),
         "practice_coverage_fraction": practice_coverage,
         "session_lap_rows_by_source": {
@@ -580,14 +655,16 @@ def main() -> None:
     parser.add_argument("--race-control", default=str(PROCESSED_DIR / "openf1_race_control.csv"))
     parser.add_argument("--pit-stops", default=str(PROCESSED_DIR / "openf1_pit.csv"))
     parser.add_argument("--openf1-drivers", default=str(PROCESSED_DIR / "openf1_drivers.csv"))
+    parser.add_argument("--skip-backtest", action="store_true", help="Skip the walk-forward ranker backtest (faster; probabilities use temperature 1.0).")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
     metrics = train_all_models(
         args.race_results, args.qualifying, args.practice, args.output_dir,
         args.sprints, args.session_laps, args.weather, args.race_weather_forecasts,
         args.race_control, args.pit_stops, args.openf1_drivers,
+        run_backtest=not args.skip_backtest,
     )
-    print(json.dumps(_json_safe(metrics), indent=2, allow_nan=False))
+    print(json.dumps(_json_safe(metrics.get("backtest_summary", {})), indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

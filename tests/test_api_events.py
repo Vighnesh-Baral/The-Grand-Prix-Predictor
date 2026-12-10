@@ -287,7 +287,7 @@ def test_pre_qualifying_race_forecast_uses_pole_predictor_grid_and_fp3_cutoff(mo
         {"driver_name": "Driver Two", "constructor_name": "Team B", "pole_score_share": 0.4, "pole_probability": 0.4},
     ])
     captured = {}
-    def fake_race_prediction(bundle, frame):
+    def fake_race_prediction(bundle, frame, history=None):
         captured["frame"] = frame.copy()
         return pd.DataFrame([
             {"driver_name": row.driver_name, "constructor_name": row.constructor_name,
@@ -306,7 +306,7 @@ def test_pre_qualifying_race_forecast_uses_pole_predictor_grid_and_fp3_cutoff(mo
     })
     monkeypatch.setattr(api, "_load_model_bundle", lambda: {"models": {}})
     monkeypatch.setattr(api, "_event_frame", fake_event_frame)
-    monkeypatch.setattr(api, "predict_pole", lambda bundle, frame, cutoff: pole_output.copy())
+    monkeypatch.setattr(api, "predict_pole", lambda bundle, frame, cutoff, history=None: pole_output.copy())
     monkeypatch.setattr(api, "predict_race", fake_race_prediction)
     monkeypatch.setattr(api, "_feature_coverage", lambda bundle, task, feature: 0.0)
     client = TestClient(api.app)

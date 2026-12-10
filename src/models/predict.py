@@ -13,6 +13,7 @@ from src.features.build_features import (
     CATEGORICAL_FEATURES, POLE_NUMERIC_FEATURES, POLE_PRE_FP_NUMERIC_FEATURES,
     RACE_NUMERIC_FEATURES,
 )
+from src.models.ranking import event_features_with_history, plackett_luce_top_k
 
 
 class ModelBundleError(RuntimeError):
@@ -164,12 +165,49 @@ def _priority_pole_score(
     return priority_score.fillna(0.5), component_scores
 
 
+def _ranker_key(cutoff: str) -> str:
+    return "pole_ranker_pre_fp" if cutoff == "PRE_FP" else f"pole_ranker_{cutoff.lower()}"
+
+
+def _predict_pole_ranker(bundle: dict[str, Any], event_frame: pd.DataFrame, cutoff: str, history: pd.DataFrame | None) -> pd.DataFrame:
+    ranker = bundle["models"][_ranker_key(cutoff)]
+    features = event_features_with_history(event_frame, history if history is not None else pd.DataFrame())
+    scores = ranker.score(features)
+    probability = _softmax(scores, ranker.temperature)
+    result = event_frame[["driver_name", "constructor_name"]].copy()
+    priority_score, components = _priority_pole_score(event_frame, before_free_practice=cutoff == "PRE_FP")
+    result["ml_model_strength"] = pd.Series(scores, index=event_frame.index).rank(pct=True).to_numpy()
+    # Informational only: a walk-forward backtest showed the hand-weighted
+    # priority score does not improve on the trained ranker.
+    result["priority_score"] = priority_score.to_numpy()
+    for name, score in components.items():
+        result[f"{name}_score"] = score.to_numpy()
+    result["pole_probability"] = probability
+    result["pole_score_share"] = probability
+    result["prediction_basis"] = "event_ranker_softmax_calibrated_on_walk_forward_backtest"
+    result["forecast_cutoff"] = "before_free_practice" if cutoff == "PRE_FP" else cutoff
+    return result.sort_values("pole_probability", ascending=False).reset_index(drop=True)
+
+
+def _softmax(scores: np.ndarray, temperature: float) -> np.ndarray:
+    from src.models.ranking import softmax
+    return softmax(scores, temperature)
+
+
 def predict_pole(
-    bundle: dict[str, Any], event_frame: pd.DataFrame, as_of_session: str = "FP3"
+    bundle: dict[str, Any], event_frame: pd.DataFrame, as_of_session: str = "FP3",
+    history: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
+    """Rank the field for pole.
+
+    ``history`` (see ``ranking.history_from_results``) supplies recency-weighted
+    form for the event ranker. Bundles without rankers use the legacy path.
+    """
     if event_frame.empty:
         return pd.DataFrame(columns=["driver_name", "constructor_name", "pole_probability", "pole_score_share"])
     cutoff = str(as_of_session).upper()
+    if cutoff in {"PRE_FP", "FP1", "FP2", "FP3"} and _ranker_key(cutoff) in bundle.get("models", {}):
+        return _predict_pole_ranker(bundle, event_frame, cutoff, history)
     if cutoff == "PRE_FP":
         model_key = "pole_pre_fp"
         numeric_features = POLE_PRE_FP_NUMERIC_FEATURES
@@ -358,13 +396,53 @@ def _simulate_race_outcomes(
     return win_prob, podium_prob, expected_finish
 
 
-def predict_race(bundle: dict[str, Any], event_frame: pd.DataFrame) -> pd.DataFrame:
+def _predict_race_ranker(bundle: dict[str, Any], event_frame: pd.DataFrame, history: pd.DataFrame | None) -> pd.DataFrame:
+    models = bundle["models"]
+    ranker = models["race_ranker"]
+    features = event_features_with_history(event_frame, history if history is not None else pd.DataFrame())
+    scores = ranker.score(features)
+    strengths = _softmax(scores, ranker.temperature)
+    X = event_frame.reindex(columns=CATEGORICAL_FEATURES + RACE_NUMERIC_FEATURES)
+    dnf_probability = np.clip(_positive_probability(models["dnf"], X), 0.0, 0.95) if "dnf" in models else np.zeros(len(event_frame))
+    first = event_frame.iloc[0]
+    seed = int(pd.to_numeric(first.get("season", 0), errors="coerce") or 0) * 100 + int(pd.to_numeric(first.get("round", 0), errors="coerce") or 0)
+    # Win/podium: Plackett-Luce with the calibrated strengths. DNF risk is
+    # already partly inside the ranker's training labels, so it is only used
+    # here to remove cars from the classified order, at half weight.
+    win_prob, podium_prob = plackett_luce_top_k(strengths, k=3, seed=seed, dnf_probability=0.5 * dnf_probability)
+    order = pd.Series(-scores, index=event_frame.index).rank(method="first").astype(int)
+    result = event_frame[["driver_name", "constructor_name"]].copy()
+    if "grid" in event_frame:
+        result["starting_grid_position"] = pd.to_numeric(event_frame["grid"], errors="coerce").to_numpy()
+    if "position" in models:
+        result["model_expected_classified_position"] = np.asarray(models["position"].predict(X), dtype=float)
+    priority_score, components = _priority_race_score(event_frame)
+    result["priority_score"] = priority_score.to_numpy()
+    result["priority_rank"] = priority_score.rank(method="average", ascending=False).to_numpy().astype(int)
+    result["ml_model_strength"] = pd.Series(scores, index=event_frame.index).rank(pct=True).to_numpy()
+    result["combined_race_strength"] = result["ml_model_strength"]
+    result["expected_classified_position"] = order.to_numpy(dtype=float)
+    result["expected_finish_position"] = order.to_numpy(dtype=float)
+    result["win_probability"] = win_prob
+    result["win_score_share"] = win_prob
+    result["podium_probability"] = podium_prob
+    result["dnf_probability"] = dnf_probability
+    result["predicted_order"] = order.to_numpy()
+    result["prediction_method"] = "event_ranker_plackett_luce"
+    for name, score in components.items():
+        result[f"priority_{name}_score"] = score.to_numpy()
+    return result.sort_values(["predicted_order"]).reset_index(drop=True)
+
+
+def predict_race(bundle: dict[str, Any], event_frame: pd.DataFrame, history: pd.DataFrame | None = None) -> pd.DataFrame:
     if event_frame.empty:
         return pd.DataFrame(columns=[
             "driver_name", "constructor_name", "expected_classified_position", "expected_finish_position",
             "win_probability", "win_score_share", "podium_probability", "dnf_probability", "predicted_order",
         ])
     models = bundle["models"]
+    if "race_ranker" in models:
+        return _predict_race_ranker(bundle, event_frame, history)
     columns = CATEGORICAL_FEATURES + RACE_NUMERIC_FEATURES
     X = event_frame.reindex(columns=columns)
     result = event_frame[["driver_name", "constructor_name"]].copy()

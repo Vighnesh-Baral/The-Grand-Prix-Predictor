@@ -193,6 +193,34 @@ npm run dev
 
 Open `http://127.0.0.1:5173`. The Constructor Intelligence view now displays the six implemented feature pillars and their local coverage; other navigation and page structure are retained.
 
+## Keeping current-season data fresh (v0.10)
+
+After every race weekend, run **one** command:
+
+```powershell
+python -m src.data.refresh_current --retrain
+```
+
+It re-downloads only the live season from Jolpica, syncs OpenF1 newest-session-first,
+and retrains. `python -m src.data.refresh_current --check` reports, without any network
+call, which completed races are missing locally. Then call `POST /api/dev/reload-data`
+(or restart the API).
+
+Why the old workflow went stale: API responses were cached forever, so the first
+download of 2026 was reused on every later run, and `--refresh` re-downloaded every
+season (hitting Jolpica's hourly limit). The live season's cache now expires after 6 hours,
+failed refreshes fall back to the cached copy, and OpenF1 no longer caches empty/404
+responses, processes sessions newest-first, and maps sessions to rounds by race date
+(Melbourne, Monte Carlo, Spa, Yas Marina and the renamed 2026 circuits were previously
+never mapped).
+
+For a first-time lap/weather backfill of earlier seasons (slow at the free tier's rate limit,
+safe to interrupt and resume):
+
+```powershell
+python -m src.data.openf1_sync --start-year 2023 --end-year 2026 --max-sessions 60
+```
+
 ## Historical data workflow
 
 Collect the historical Jolpica-compatible tables first:
@@ -289,7 +317,9 @@ python -m src.models.train_models
 Training writes:
 
 - `artifacts/f1_models.joblib`
-- `artifacts/metrics.json`
+- `artifacts/metrics.json` (see `backtest_summary` for the walk-forward evaluation of the event rankers)
+
+Use `--skip-backtest` for a faster retrain (probabilities then use an uncalibrated softmax).
 
 Review `feature_coverage_fraction` for each task before trusting a prediction. The readiness endpoint only marks pace-aware training coverage ready when it finds at least 20 complete GP weekends (FP1, FP2, FP3 and R) across at least three seasons; this is a minimum data-coverage gate, not evidence of good accuracy. If practice/race lap coverage is low, the model has not learned those inputs reliably. Do not infer a trained feature from the fact that the API can calculate it at prediction time.
 
@@ -391,4 +421,4 @@ Jolpica data is made available under CC BY-NC-SA 4.0 non-commercial terms. Attri
 
 The React frontend has been restyled as a long-form editorial landing page and a separate premium analytics workspace. The landing page retains the title **THE GRAND PRIX PREDICTOR** (without a trailing full stop), removes the landing-page navigation strip, presents the supplied F1 concept car with a graphite material override and animated illustrative airflow/pressure-style layers, and adds motorsport editorial sections with attributed imagery. The platform workspace now uses horizontal navigation, a photo-led Race Centre, asymmetric analysis panels, circuit-country flags and driver/constructor nationality flags where a mapping is known. Existing API-backed prediction and intelligence pages are retained.
 
-See `frontend/README.md` for run instructions and `CREDITS.md` for image / 3D asset attribution. Wikimedia photos, FlagCDN flags, Google Fonts and the model-viewer browser runtime load remotely, so the front end needs internet access for those visual assets. The airflow overlay is an illustrative animation, not a CFD calculation.
+See `frontend/README.md` for run instructions and `CREDITS.md` for image / 3D asset attribution. Wikimedia photos, FlagCDN flags and Google Fonts load remotely (the 3D car is rendered locally with Three.js), so the front end needs internet access for those visual assets. The airflow streamlines and pressure map are illustrative visualisations built from the car's geometry, not a CFD calculation.

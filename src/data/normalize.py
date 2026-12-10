@@ -72,7 +72,7 @@ def normalize_race_results(records: list[dict[str, Any]]) -> pd.DataFrame:
             "constructor_name": constructor_name,
             "grid": _as_int(item.get("grid")),
             "position": _as_int(item.get("position")),
-            "position_order": _as_int(item.get("positionOrder")),
+            "position_order": _as_int(item.get("positionOrder") if item.get("positionOrder") is not None else item.get("position")),  # Jolpica API omits positionOrder; its `position` is the full classification order
             "points": pd.to_numeric(item.get("points"), errors="coerce"),
             "laps": _as_int(item.get("laps")),
             "status": item.get("status"),

@@ -58,6 +58,8 @@ def build_gp_history(
         quali = qr[(qr["season"] == year) & (qr["round"] == round_no)].copy() if not qr.empty else pd.DataFrame()
         if not race.empty:
             race["position_order"] = pd.to_numeric(race.get("position_order"), errors="coerce")
+            if "position" in race:       # Jolpica rows carry `position` (official order) without positionOrder
+                race["position_order"] = race["position_order"].fillna(pd.to_numeric(race["position"], errors="coerce"))
             podium = race[race["position_order"].between(1, 3)].sort_values("position_order")
             winner = podium[podium["position_order"] == 1].head(1)
         else:
@@ -103,5 +105,9 @@ def build_gp_history(
             "fp3_fastest": fastest_in("FP3"),
             "fp_combined_fastest": fastest_in("FP"),
             "race_date": getattr(event, "date", None),
+            "result_status": "Classified" if not winner.empty else (
+                "Pending" if pd.notna(pd.to_datetime(getattr(event, "date", None), errors="coerce"))
+                and pd.to_datetime(getattr(event, "date", None), errors="coerce").date() >= pd.Timestamp.utcnow().date()
+                else "Result unavailable"),
         })
     return pd.DataFrame(output)

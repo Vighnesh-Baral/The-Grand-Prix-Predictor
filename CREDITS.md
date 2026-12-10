@@ -6,6 +6,8 @@
 - Source: https://sketchfab.com/3d-models/f1-2026-concept-polygon-model-ea3bde709b1e4dc9b0ec8557d106ed42
 - Licence: Creative Commons Attribution 4.0 International (CC BY 4.0).
 - The model was supplied by the project owner as a GLB. The frontend applies a graphite PBR material because the supplied file does not define a base-colour material. Animated airflow and pressure-style overlays are illustrative and are not CFD simulation output.
+- `frontend/public/models/f1-car-optimised.glb` is a modified version of that model (welded, simplified to about 280k triangles and meshopt-compressed with glTF-Transform) used by the Three.js landing scene. The original `f1-car.glb` is kept unchanged.
+- `frontend/public/models/aero-streamlines.json` is generated from the model outline by `tools/bake_aero_streamlines.py`. Streamlines and the surface pressure map are illustrative explanations, not CFD solver output or measured data.
 
 ## Formula One photography
 

@@ -24,6 +24,7 @@ from src.features.build_features import build_event_prediction_frame
 from src.historical.gp_history import build_gp_history
 from src.historical.standings import local_constructor_standings, local_driver_standings
 from src.models.predict import ModelBundleError, load_model_bundle, predict_pole, predict_race
+from src.models.ranking import history_from_results
 from src.features.weekend_pace import summarise_constructor_pace
 from src.data.openf1_sync import OpenF1Sync, status as openf1_status
 from src.data.open_meteo_client import OpenMeteoClient
@@ -276,6 +277,12 @@ def _event_frame(
         )
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Could not construct event features: {exc}") from exc
+
+
+def _ranking_history() -> pd.DataFrame:
+    """Race/qualifying history used for the event rankers' recency-weighted form."""
+    t = load_tables()
+    return history_from_results(t.get("race_results", pd.DataFrame()), t.get("qualifying", pd.DataFrame()))
 
 
 def _load_model_bundle() -> dict[str, Any]:
@@ -1052,6 +1059,13 @@ def circuit_history(
             "season_range": f"{season}–{effective_last}", "rows": _records(history), "available": not history.empty}
 
 
+@app.get("/api/nationalities")
+def nationalities() -> dict[str, Any]:
+    """Driver/constructor flag codes for the UI (ID first, then normalised name). See src/data/nationality.py."""
+    from src.data.nationality import nationality_lookup
+    return nationality_lookup()
+
+
 @app.get("/api/model/metrics")
 def model_metrics() -> dict[str, Any]:
     return _metrics()
@@ -1105,7 +1119,7 @@ def pole_prediction(request: EventPredictionRequest) -> dict[str, Any]:
                 ),
             )
     try:
-        prediction = predict_pole(bundle, frame, request.as_of_session)
+        prediction = predict_pole(bundle, frame, request.as_of_session, history=_ranking_history())
     except ModelBundleError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     classification_practice = bool(frame.get("fp_session_count", pd.Series(dtype=float)).notna().any())
@@ -1214,7 +1228,7 @@ def race_prediction(request: EventPredictionRequest) -> dict[str, Any]:
                     "Run the Pole Predictor after the selected practice session has been ingested, or choose the pre-free-practice stage."
                 ))
         try:
-            pole_grid = predict_pole(bundle, pole_frame, request.as_of_session)
+            pole_grid = predict_pole(bundle, pole_frame, request.as_of_session, history=_ranking_history())
         except ModelBundleError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if pole_grid.empty:
@@ -1247,7 +1261,7 @@ def race_prediction(request: EventPredictionRequest) -> dict[str, Any]:
     frame = race_frame
     if frame.empty:
         raise HTTPException(status_code=422, detail="No driver candidates could be assembled for this event.")
-    prediction = predict_race(bundle, frame)
+    prediction = predict_race(bundle, frame, history=_ranking_history())
     race_pace_coverage = _feature_coverage(bundle, "winner", "constructor_race_longrun_gap_recent3_pct")
     current_longrun_coverage = _feature_coverage(bundle, "winner", "constructor_practice_longrun_gap_pct")
     reliability_coverage = _feature_coverage(bundle, "winner", "constructor_dnf_rate_recent5")
@@ -1316,9 +1330,25 @@ def race_prediction(request: EventPredictionRequest) -> dict[str, Any]:
 def reload_local_data() -> dict[str, str]:
     """Clear in-process CSV cache after local data ingestion has been rerun."""
     load_tables.cache_clear()
+    from src.data.nationality import nationality_lookup
+    nationality_lookup.cache_clear()
     return {"status": "reloaded", "message": "Local CSV tables will be read again on the next API request."}
 
 
+# Browser/OS icons copied from frontend/public by the Vite build (favicon, touch icon, manifest).
+_ROOT_STATIC_FILES = {"favicon.ico": "image/x-icon", "favicon.svg": "image/svg+xml",
+                      "apple-touch-icon.png": "image/png", "site.webmanifest": "application/manifest+json"}
+
+
+@app.get("/{filename}", include_in_schema=False)
+def root_static_file(filename: str) -> Any:
+    if filename not in _ROOT_STATIC_FILES or not (STATIC_DIR / filename).exists():
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(STATIC_DIR / filename, media_type=_ROOT_STATIC_FILES[filename])
+
+
+if STATIC_DIR.exists():
+    app.mount("/icons", StaticFiles(directory=STATIC_DIR / "icons", check_dir=False), name="icons")
 if STATIC_DIR.exists() and (STATIC_DIR / "assets").exists():
     app.mount("/assets", StaticFiles(directory=STATIC_DIR / "assets"), name="assets")
 if STATIC_DIR.exists():
